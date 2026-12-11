@@ -53,7 +53,10 @@ def build_container(app: Flask) -> ServiceContainer:
 
     alert_strategy = TelegramAlertStrategy(telegram_notifier)
     incident_service = IncidentService(
-        repo=incident_repo, notifier=telegram_notifier, strategy=alert_strategy
+        repo=incident_repo,
+        notifier=telegram_notifier,
+        strategy=alert_strategy,
+        event_repo=event_repo,
     )
     alert_service = AlertService(
         strategy=alert_strategy,

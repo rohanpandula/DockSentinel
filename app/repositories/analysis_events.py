@@ -494,3 +494,20 @@ class AnalysisEventRepository:
             for c in db.session.query(AnalysisEvent.container_name).distinct().all()
             if c[0]
         ]
+
+    def has_recent_throttled(self, container_name: str, since: datetime) -> bool:
+        """True if ``container_name`` had rate-limited or queued events at or after ``since``."""
+        if not container_name:
+            return False
+        row = (
+            db.session.query(AnalysisEvent.id)
+            .filter(
+                and_(
+                    AnalysisEvent.container_name == container_name,
+                    AnalysisEvent.status.in_(("rate_limited", "queued")),
+                    AnalysisEvent.created_at >= since,
+                )
+            )
+            .first()
+        )
+        return row is not None

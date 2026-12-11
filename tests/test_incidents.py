@@ -545,6 +545,7 @@ def test_repository_open_lookup_and_stale_listing(app):
 def test_container_wires_the_incident_layer(container):
     assert container.incident_service is not None
     assert container.incident_repo is not None
+    assert container.incident_service.event_repo is container.event_repo
     assert container.alert_service.incident_service is container.incident_service
     assert container.coordinator.incident_service is container.incident_service
 
@@ -630,3 +631,153 @@ def test_new_incident_message_carries_a_resolve_button(app, container):
         assert resolve["text"] == "✅ Resolve"
         incident_id = int(resolve["callback_data"].split(":")[1])
         assert container.incident_repo.get(incident_id) is not None
+
+
+# ── fuzzy summary grouping & throttled auto-resolve ────────────
+
+
+def test_paraphrased_summaries_fold_into_single_incident(svc):
+    """LLM rewordings of the same ongoing outage must edit in place instead of paging again."""
+    frigate_summaries = [
+        "frigate-cry's ffmpeg process for camera g3_instant is crashing repeatedly due to RTSP stream failures on 127.0.0.1:8554.",
+        "frigate-cry is in a crash loop attempting to connect to a non-responsive RTSP stream at rtsp://127.0.0.1:8554/g3_instant.",
+        "frigate-cry's ffmpeg subprocess for stream g3_instant is in a crash loop, unable to read frames from the upstream RTSP source.",
+    ]
+    for s in frigate_summaries:
+        svc.service.notify(_event(name="frigate-cry", summary=s), _cfg(), "🚨 CRITICAL · frigate-cry\n" + s)
+    db.session.commit()
+
+    assert len(svc.strategy.sent) == 1
+    assert len(svc.strategy.edits) == 2
+    frigate_inc = Incident.query.filter_by(container_name="frigate-cry").one()
+    assert frigate_inc.occurrence_count == 3
+    assert frigate_inc.summary == frigate_summaries[0]
+    assert frigate_inc.as_dict()["summary"] == frigate_summaries[0]
+
+    tunnel_summaries = [
+        "Unraid-Cloudflared-Tunnel cannot reach its origin service at 172.24.0.4:80 due to 'no route to host', causing all proxied requests to fail.",
+        "Unraid-Cloudflared-Tunnel cannot route traffic to the origin service at 172.24.0.4:80 due to 'no route to host' errors.",
+        "Unraid-Cloudflared-Tunnel cannot reach the origin service at 172.24.0.4:80 due to 'no route to host', causing all tunnel requests to fail.",
+    ]
+    for s in tunnel_summaries:
+        svc.service.notify(
+            _event(name="Unraid-Cloudflared-Tunnel", summary=s),
+            _cfg(),
+            "🚨 CRITICAL · Unraid-Cloudflared-Tunnel\n" + s,
+        )
+    db.session.commit()
+
+    assert len(svc.strategy.sent) == 2
+    assert len(svc.strategy.edits) == 4
+    tunnel_inc = Incident.query.filter_by(container_name="Unraid-Cloudflared-Tunnel").one()
+    assert tunnel_inc.occurrence_count == 3
+
+
+def test_distinct_problems_on_same_container_stay_separate_despite_fuzzy_matching(svc):
+    pairs = [
+        (
+            "frigate-cry",
+            "frigate-cry ffmpeg crash loop g3_instant rtsp",
+            "frigate-cry sqlite database locked corruption",
+        ),
+        (
+            "Unraid-Cloudflared-Tunnel",
+            "Unraid-Cloudflared-Tunnel cannot reach 172.24.0.4 no route to host",
+            "Unraid-Cloudflared-Tunnel invalid tunnel token authentication failed",
+        ),
+        (
+            "api",
+            "db connection refused",
+            "redis connection timeout",
+        ),
+    ]
+    for cname, first, second in pairs:
+        svc.service.notify(_event(name=cname, summary=first), _cfg(), f"🚨 CRITICAL · {cname}\n{first}")
+        svc.service.notify(_event(name=cname, summary=second), _cfg(), f"🚨 CRITICAL · {cname}\n{second}")
+    db.session.commit()
+
+    assert len(svc.strategy.sent) == 6
+    assert svc.strategy.edits == []
+    assert Incident.query.count() == 6
+
+
+def test_resolve_stale_skips_incidents_with_recent_throttled_events(app):
+    from app.repositories.analysis_events import AnalysisEventRepository
+
+    with app.app_context():
+        notifier = _Notifier()
+        strategy = _Strategy(notifier)
+        event_repo = AnalysisEventRepository()
+        service = IncidentService(
+            repo=IncidentRepository(),
+            notifier=notifier,
+            strategy=strategy,
+            event_repo=event_repo,
+        )
+        now = utcnow_naive()
+        service.notify(
+            _event(name="Unraid-Cloudflared-Tunnel", summary="no route to host"),
+            _cfg(),
+            "🚨 CRITICAL · Unraid-Cloudflared-Tunnel",
+        )
+        db.session.commit()
+        incident = Incident.query.one()
+        incident.first_seen_at = now - timedelta(hours=2)
+        incident.last_seen_at = now - timedelta(minutes=45)
+        db.session.add(
+            AnalysisEvent(
+                container_id="c1",
+                container_name="Unraid-Cloudflared-Tunnel",
+                status="rate_limited",
+                classification="noise",
+                created_at=now - timedelta(minutes=5),
+            )
+        )
+        db.session.commit()
+        strategy.sent.clear()
+        notifier.edits.clear()
+
+        # Rate-limited activity within the resolve window keeps the incident open.
+        assert service.resolve_stale(now=now) == []
+        assert Incident.query.one().status == "open"
+        assert strategy.sent == [] and notifier.edits == []
+
+        # Once throttled events also fall outside the resolve cutoff, it resolves normally.
+        assert service.resolve_stale(now=now + timedelta(minutes=30)) == [incident]
+        assert Incident.query.one().status == "resolved"
+
+
+def test_repository_list_open_for_container_orders_newest_first(app):
+    with app.app_context():
+        repo = IncidentRepository()
+        now = utcnow_naive()
+        older = Incident(
+            signature="s1",
+            container_name="web",
+            classification="critical",
+            status="open",
+            first_seen_at=now - timedelta(hours=2),
+            last_seen_at=now - timedelta(hours=1),
+        )
+        newer = Incident(
+            signature="s2",
+            container_name="web",
+            classification="critical",
+            status="open",
+            first_seen_at=now - timedelta(minutes=30),
+            last_seen_at=now - timedelta(minutes=5),
+        )
+        closed = Incident(
+            signature="s3",
+            container_name="web",
+            classification="critical",
+            status="resolved",
+            first_seen_at=now - timedelta(minutes=10),
+            last_seen_at=now,
+        )
+        for row in (older, newer, closed):
+            repo.add(row)
+        db.session.commit()
+
+        assert [i.id for i in repo.list_open_for_container("web")] == [newer.id, older.id]
+        assert repo.list_open_for_container("") == []

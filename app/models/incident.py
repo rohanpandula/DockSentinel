@@ -25,6 +25,7 @@ class Incident(db.Model):
     container_name = db.Column(db.String(255), nullable=False, index=True)
     classification = db.Column(db.String(16), nullable=False, default="critical")
     title = db.Column(db.String(500), nullable=True)
+    summary = db.Column(db.Text, nullable=True)
     status = db.Column(db.String(16), nullable=False, default="open", server_default="open", index=True)
 
     first_seen_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive)
@@ -57,6 +58,7 @@ class Incident(db.Model):
             "container_name": self.container_name,
             "classification": self.classification,
             "title": self.title,
+            "summary": self.summary,
             "status": self.status,
             "first_seen_at": self.first_seen_at.isoformat() if self.first_seen_at else None,
             "last_seen_at": self.last_seen_at.isoformat() if self.last_seen_at else None,

@@ -93,6 +93,69 @@ def incident_signature(
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:SIGNATURE_LENGTH]
 
 
+_SUMMARY_STOPWORDS = frozenset({
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+    "in", "on", "at", "to", "for", "of", "with", "by", "from", "as",
+    "and", "or", "but", "not", "no", "its", "it", "this", "that", "these", "those",
+    "has", "have", "had", "due", "into", "causing", "unable", "cannot", "cant",
+    "all", "repeatedly", "continuously", "error", "errors", "fail", "failed", "failing",
+    "failure", "failures", "container", "service", "server", "system", "process",
+    "subprocess", "worker", "attempting", "preventing", "where", "when", "while",
+})
+_SCHEME_HOST_RE = re.compile(r"\b(?:https?|rtsp|tcp|udp)://[^/\s]+/?")
+_IP_PORT_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
+_NON_WORD_RE = re.compile(r"[^a-z0-9_]+")
+_CONTAINER_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+SUMMARY_MATCH_MIN_SHARED = 2
+SUMMARY_MATCH_MIN_OVERLAP = 0.4
+
+
+def summary_tokens(summary: str | None, container_name: str | None = None) -> set[str]:
+    """Extract informative content tokens from an incident summary for fuzzy matching."""
+    text = (summary or "").lower()
+    if container_name:
+        cname = container_name.lower()
+        text = text.replace(cname, " ")
+        for part in _CONTAINER_SPLIT_RE.split(cname):
+            if len(part) >= 3:
+                text = re.sub(rf"\b{re.escape(part)}\b", " ", text)
+    text = _SCHEME_HOST_RE.sub(" ", text)
+    text = _IP_PORT_RE.sub(" ", text)
+    text = _NON_WORD_RE.sub(" ", text)
+    tokens: set[str] = set()
+    for word in text.split():
+        if len(word) <= 2 or word.isdigit() or word in _SUMMARY_STOPWORDS:
+            continue
+        for suffix in ("ing", "ed", "es", "s"):
+            if len(word) > len(suffix) + 3 and word.endswith(suffix):
+                word = word[: -len(suffix)]
+                break
+        if word not in _SUMMARY_STOPWORDS:
+            tokens.add(word)
+    return tokens
+
+
+def summary_overlap(
+    a: str | None, b: str | None, container_name: str | None = None
+) -> tuple[float, int]:
+    """Return ``(overlap_coefficient, shared_token_count)`` for two summaries."""
+    ta = summary_tokens(a, container_name=container_name)
+    tb = summary_tokens(b, container_name=container_name)
+    if not ta or not tb:
+        return 0.0, 0
+    shared = len(ta & tb)
+    return shared / min(len(ta), len(tb)), shared
+
+
+def summary_similarity_match(
+    a: str | None, b: str | None, container_name: str | None = None
+) -> bool:
+    """True when two summaries for the same container likely describe the same problem."""
+    overlap, shared = summary_overlap(a, b, container_name=container_name)
+    return shared >= SUMMARY_MATCH_MIN_SHARED and overlap >= SUMMARY_MATCH_MIN_OVERLAP
+
+
 def format_duration(delta: timedelta) -> str:
     """Human duration for resolve notices: '3d 4h', '2h 15m', '45m', '30s'."""
     seconds = int(max(0, delta.total_seconds()))
@@ -146,11 +209,13 @@ class IncidentService:
         notifier: Any = None,
         strategy: Any = None,
         settings_provider: Any = None,
+        event_repo: Any = None,
     ) -> None:
         self.repo = repo
         self.notifier = notifier
         self.strategy = strategy
         self._settings_provider = settings_provider
+        self.event_repo = event_repo
 
     # -- settings ----------------------------------------------------------
 
@@ -252,6 +317,22 @@ class IncidentService:
             )
             if found is not None:
                 return found
+        if container_name and summary and hasattr(self.repo, "list_open_for_container"):
+            best: Incident | None = None
+            best_score = (0.0, 0)
+            for candidate in self.repo.list_open_for_container(container_name):
+                if not candidate.summary:
+                    continue
+                overlap, shared = summary_overlap(
+                    candidate.summary, summary, container_name=container_name
+                )
+                if shared >= SUMMARY_MATCH_MIN_SHARED and overlap >= SUMMARY_MATCH_MIN_OVERLAP:
+                    score = (overlap, shared)
+                    if score > best_score:
+                        best_score = score
+                        best = candidate
+            if best is not None:
+                return best
         return None
 
     # -- entry points ------------------------------------------------------
@@ -308,6 +389,7 @@ class IncidentService:
                 container_name=container_name or "",
                 classification=(classification or "critical"),
                 title=_first_line(message)[:500] or None,
+                summary=(summary or None),
                 status="open",
                 first_seen_at=now,
                 last_seen_at=now,
@@ -326,6 +408,7 @@ class IncidentService:
             # Re-key to the new severity so later occurrences hit the exact lookup.
             incident.signature = signature
             incident.title = _first_line(message)[:500] or incident.title
+            incident.summary = summary or incident.summary
             return self._send_new(strategy, config, incident, message, reply_markup, now)
 
         # 3. Still open and still going after the reminder window → ping again.
@@ -366,6 +449,12 @@ class IncidentService:
 
         cutoff = now - timedelta(minutes=incident_config.resolve_after_minutes)
         stale = self.repo.list_stale_open(cutoff)
+        if self.event_repo is not None and hasattr(self.event_repo, "has_recent_throttled"):
+            stale = [
+                inc
+                for inc in stale
+                if not self.event_repo.has_recent_throttled(inc.container_name, cutoff)
+            ]
         if not stale:
             return []
 
