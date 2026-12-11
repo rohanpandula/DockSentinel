@@ -5,12 +5,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# System deps (as root) — curl for HEALTHCHECK, node for CLI backends.
+# System deps (as root) — curl for HEALTHCHECK; CLI backends (node/npm) are opt-in.
+ARG INSTALL_CLI_BACKENDS=false
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl nodejs npm \
+    && apt-get install -y --no-install-recommends curl \
+    && if [ "$INSTALL_CLI_BACKENDS" = "true" ]; then \
+        apt-get install -y --no-install-recommends nodejs npm \
+        && npm install -g @openai/codex@latest @google/gemini-cli@latest; \
+    fi \
     && rm -rf /var/lib/apt/lists/*
-
-RUN npm install -g @openai/codex@latest @google/gemini-cli@latest
 
 # Create non-root user BEFORE COPY so --chown can land in a single layer.
 RUN groupadd --system --gid 1000 appuser \
@@ -31,6 +34,6 @@ USER appuser
 EXPOSE 5000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://localhost:5000/api/health || exit 1
+    CMD sh -c 'curl -fsS http://localhost:${APP_PORT:-5000}/api/health || exit 1'
 
 CMD ["/app/docker-entrypoint.sh"]

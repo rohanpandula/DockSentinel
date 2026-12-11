@@ -13,6 +13,10 @@ services:
       - CLI_BACKENDS_DIR=/app/llm-backends
       - SECRET_KEY=${SECRET_KEY:?Set SECRET_KEY in your shell or .env before running docker compose}
       - PYTHONUNBUFFERED=1
+      # Set false when another container already long-polls the same Telegram bot token.
+      - TELEGRAM_POLL_ENABLED=${TELEGRAM_POLL_ENABLED:-true}
+      # Set true only behind a trusted reverse proxy that strips/rewrites X-Forwarded-Host.
+      - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-false}
     volumes:
       - docksentinel_data:/data
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -20,6 +24,16 @@ services:
     # the host) resolve on Linux/Unraid; Docker Desktop already provides it.
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "1"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:5000/api/health"]
       interval: 30s

@@ -81,9 +81,17 @@ def test_cross_site_post_rejected(client):
     assert r.status_code == 403
 
 
-def test_null_origin_rejected_and_forwarded_host_accepted(client):
+def test_null_origin_rejected_and_forwarded_host_accepted(client, monkeypatch):
     r = client.put("/api/settings", json={"llm_model": "x"}, headers={"Origin": "null"})
     assert r.status_code == 403
+    # Untrusted X-Forwarded-Host must be rejected unless TRUST_PROXY_HEADERS=true.
+    r = client.put(
+        "/api/settings",
+        json={"llm_model": "spoof"},
+        headers={"Origin": "https://sentinel.home.example", "X-Forwarded-Host": "sentinel.home.example"},
+    )
+    assert r.status_code == 403
+    monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
     r = client.put(
         "/api/settings",
         json={"llm_model": "viaproxy"},

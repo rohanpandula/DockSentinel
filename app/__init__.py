@@ -29,6 +29,36 @@ def _ensure_sqlite_parent_dir(app: Flask, database_uri: str) -> None:
         os.makedirs(parent, exist_ok=True)
 
 
+def _install_sqlite_pragmas(app: Flask, database_uri: str) -> None:
+    """Configure SQLite WAL, busy_timeout, and temp_store per connection."""
+    if not database_uri.startswith("sqlite:"):
+        return
+
+    from sqlalchemy import event
+
+    raw_path = database_uri.removeprefix("sqlite:///")
+    is_memory = raw_path in {"", ":memory:"} or ":memory:" in database_uri
+
+    with app.app_context():
+        engine = db.engine
+        if getattr(engine, "_ds_sqlite_pragmas_installed", False):
+            return
+
+        @event.listens_for(engine, "connect")
+        def _set_sqlite_pragmas(dbapi_connection, _connection_record):
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA busy_timeout=5000")
+                if not is_memory:
+                    cursor.execute("PRAGMA journal_mode=WAL")
+                    cursor.execute("PRAGMA synchronous=NORMAL")
+                    cursor.execute("PRAGMA temp_store=MEMORY")
+            finally:
+                cursor.close()
+
+        engine._ds_sqlite_pragmas_installed = True
+
+
 def _register_blueprints(app: Flask) -> None:
     from app.api.exclusions import bp as exclusions_bp
     from app.api.health import bp as health_bp
@@ -90,6 +120,7 @@ def create_app() -> Flask:
 
     _ensure_sqlite_parent_dir(app, app.config["SQLALCHEMY_DATABASE_URI"])
     db.init_app(app)
+    _install_sqlite_pragmas(app, app.config["SQLALCHEMY_DATABASE_URI"])
 
     with app.app_context():
         # Import models so SQLAlchemy's metadata knows about every table

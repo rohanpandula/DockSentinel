@@ -30,16 +30,16 @@ def _same_origin(header_value: str, host: str) -> bool:
 def _accepted_hosts() -> set[str]:
     """Hosts a browser may legitimately name in Origin/Referer.
 
-    Behind a reverse proxy that rewrites ``Host`` (nginx ``proxy_set_header
-    Host $upstream``), the browser's Origin names the public host while
-    ``request.host`` is the upstream — so honour ``X-Forwarded-Host`` too.
+    Only honour ``X-Forwarded-Host`` when ``TRUST_PROXY_HEADERS`` is enabled,
+    so a direct client cannot spoof ``X-Forwarded-Host`` to bypass CSRF.
     """
     hosts = {request.host.lower()}
-    forwarded = request.headers.get("X-Forwarded-Host", "")
-    for candidate in forwarded.split(","):
-        candidate = candidate.strip().lower()
-        if candidate:
-            hosts.add(candidate)
+    if os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower() in {"1", "true", "yes"}:
+        forwarded = request.headers.get("X-Forwarded-Host", "")
+        for candidate in forwarded.split(","):
+            candidate = candidate.strip().lower()
+            if candidate:
+                hosts.add(candidate)
     return hosts
 
 

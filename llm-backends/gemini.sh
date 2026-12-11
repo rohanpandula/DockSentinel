@@ -7,5 +7,9 @@ if ! command -v gemini >/dev/null 2>&1; then
 fi
 
 prompt="$(cat)"
+# The prompt contains untrusted container logs: enable Gemini sandbox mode when supported.
+if gemini --help 2>/dev/null | grep -q -- '--sandbox'; then
+  exec gemini --sandbox -p "$prompt"
+fi
 # `exec` so a timeout kills the real process, not just this wrapper.
 exec gemini -p "$prompt"

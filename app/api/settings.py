@@ -37,6 +37,7 @@ def update_settings(body: UpdateSettingsBody):
         setattr(settings, key, value)
 
     services.settings_repo.save()
+    services.sentinel.invalidate_cache()
     services.coordinator.refresh_schedule()
 
     return SettingsSchema.model_validate(settings).model_dump(), 200
@@ -65,5 +66,9 @@ def test_llm_connection():
 
     state = SentinelState.singleton()
     state.llm_last_test_ok_at = utcnow_naive()
+    state.llm_failure_count = 0
+    state.last_error = None
+    if state.enabled:
+        state.runtime_status = "running"
     services.settings_repo.save()
     return TestLLMResponse(ok=True).model_dump(), 200

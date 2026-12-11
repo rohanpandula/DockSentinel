@@ -37,4 +37,4 @@ fi
 
 alembic upgrade head
 
-exec python -m flask --app app run --host 0.0.0.0 --port "${APP_PORT:-5000}"
+exec waitress-serve --host=0.0.0.0 --port="${APP_PORT:-5000}" --threads=8 --call app:create_app

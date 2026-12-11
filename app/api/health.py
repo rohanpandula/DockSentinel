@@ -12,4 +12,10 @@ bp = Blueprint("health_api", __name__, url_prefix="/api")
 @bp.get("/health")
 def health():
     state = SentinelState.singleton()
-    return HealthResponse(runtime=SentinelStateSchema.model_validate(state)).model_dump(), 200
+    if not state.enabled:
+        status = "stopped"
+    elif state.runtime_status == "degraded" or (state.llm_failure_count or 0) > 0 or bool(state.last_error):
+        status = "degraded"
+    else:
+        status = "ok"
+    return HealthResponse(status=status, runtime=SentinelStateSchema.model_validate(state)).model_dump(), 200

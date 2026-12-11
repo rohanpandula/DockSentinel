@@ -14,7 +14,7 @@ from app.repositories import incident_queries
 from app.repositories.incidents import IncidentRepository
 from app.schemas.settings import ALLOWED_SETTINGS_FIELDS, MASK, SECRET_FIELDS, UpdateSettingsBody
 from app.services.incident_actions import resolve_incident
-from app.services.sentinel import classification_rank
+from app.services.sentinel import classification_rank, matches_exclusion_pattern
 from app.time_utils import utcnow_naive
 from app.web.markdown_lite import render_markdown
 from app.web.pipeline_view import (
@@ -160,37 +160,98 @@ def dashboard():
     settings = container.settings_repo.get()
     now = utcnow_naive()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    today_events = container.event_repo.get_today(today_start)
 
     # "noise" = the LLM looked and said noise; "skipped" = never reached the LLM
     # (prefilter / dedup / rate limit / coalesce queue / exclusion).
     counts = {"critical": 0, "warning": 0, "noise": 0, "skipped": 0, "errors": 0, "alerted": 0}
-    attention: list[dict] = []
-    for event in today_events:
-        if event.status == "analyzed":
-            if event.classification in counts:
-                counts[event.classification] += 1
-            if event.alert_sent:
-                counts["alerted"] += 1
-            elif event.classification in {"critical", "warning"}:
-                outcome = alert_outcome(event, settings)
-                # Warnings under the chosen threshold are by design, not "attention".
-                if outcome["kind"] != "below" or event.classification == "critical":
-                    attention.append({"event": event, "outcome": outcome})
-        elif event.status in {"parse_error", "llm_error"}:
-            counts["errors"] += 1
-        elif event.status in SKIPPED_STATUSES:
-            counts["skipped"] += 1
-        elif event.status == "container_event" and event.alert_sent:
-            counts["alerted"] += 1
-        # container_event rows (die/oom/restart) are lifecycle signals, not chunks — not counted here.
-    attention = sorted(attention, key=lambda a: (-classification_rank(a["event"].classification), -(a["event"].created_at or now).timestamp()))[:8]
+    fleet_rows = container.event_repo.get_today_fleet_rows(today_start)
+    latest_summaries = container.event_repo.get_today_latest_summaries(today_start)
 
     mutes = container.mute_repo.list_active(now)
     known_containers = _list_running_containers()
     open_count = incident_queries.count_open()
     open_names = incident_queries.open_container_names()
-    fleet = _fleet(today_events, settings, mutes, container.sentinel.is_excluded_container, set(known_containers) | open_names)
+    muted_names = {m.container_name for m in mutes}
+
+    rows: dict[str, dict] = {}
+    for cname, status, classification, alert_sent, has_alert_error, cnt, max_at, max_cid in fleet_rows:
+        row = rows.setdefault(
+            cname,
+            {
+                "name": cname,
+                "container_id": max_cid,
+                "worst": None,
+                "events": 0,
+                "analyzed": 0,
+                "alerted": 0,
+                "suppressed": 0,
+                "errors": 0,
+                "lifecycle": 0,
+                "last_at": None,
+                "last_summary": latest_summaries.get(cname),
+            },
+        )
+        row["events"] += cnt
+        if status == "analyzed":
+            if classification in counts:
+                counts[classification] += cnt
+            row["analyzed"] += cnt
+            row["worst"] = worst_classification(row["worst"], classification)
+            if alert_sent:
+                counts["alerted"] += cnt
+                row["alerted"] += cnt
+            elif has_alert_error:
+                row["suppressed"] += cnt
+        elif status in {"parse_error", "llm_error"}:
+            counts["errors"] += cnt
+            row["errors"] += cnt
+        elif status in SKIPPED_STATUSES:
+            counts["skipped"] += cnt
+        elif status == "container_event":
+            row["lifecycle"] += cnt
+            if alert_sent:
+                counts["alerted"] += cnt
+                row["alerted"] += cnt
+        if row["last_at"] is None or (max_at and max_at > row["last_at"]):
+            row["last_at"] = max_at
+            row["container_id"] = max_cid or row["container_id"]
+
+    for name in set(known_containers) | open_names:
+        rows.setdefault(
+            name,
+            dict(
+                name=name,
+                container_id=None,
+                worst=None,
+                events=0,
+                analyzed=0,
+                alerted=0,
+                suppressed=0,
+                errors=0,
+                lifecycle=0,
+                last_at=None,
+                last_summary=None,
+            ),
+        )
+    for row in rows.values():
+        row["muted"] = row["name"] in muted_names
+        row["excluded"] = container.sentinel.is_excluded_container(row["name"])
+        row["rank"] = classification_rank(row["worst"])
+        if row["errors"]:
+            row["rank"] = max(row["rank"], 1)
+    fleet = sorted(rows.values(), key=lambda r: (-r["rank"], -r["alerted"], -r["events"], r["name"]))
+
+    attention: list[dict] = []
+    for event in container.event_repo.get_today_attention_events(today_start, limit=25):
+        outcome = alert_outcome(event, settings)
+        # Warnings under the chosen threshold are by design, not "attention".
+        if outcome["kind"] != "below" or event.classification == "critical":
+            attention.append({"event": event, "outcome": outcome})
+    attention = sorted(
+        attention,
+        key=lambda a: (-classification_rank(a["event"].classification), -(a["event"].created_at or now).timestamp()),
+    )[:8]
+
     for row in fleet:
         row["open_incident"] = row["name"] in open_names
         row["needs_attention"] = row["rank"] > 0 or row["open_incident"]
@@ -198,9 +259,12 @@ def dashboard():
     if fleet_view == "attention":
         fleet = [row for row in fleet if row["needs_attention"]]
     selected = next((row for row in fleet if row["name"] == request.args.get("container")), fleet[0] if fleet else None)
-    selected_events = [e for e in today_events if selected and (e.container_name or e.container_id or "?") == selected["name"]]
-    selected_events.sort(key=lambda e: e.created_at or today_start, reverse=True)
-    evidence = next((e for e in selected_events if e.status in {"analyzed", "llm_error", "parse_error", "container_event"}), selected_events[0] if selected_events else None)
+    if selected is not None:
+        selected_events = container.event_repo.get_container_funnel_events(selected["name"], today_start)
+        evidence = container.event_repo.get_latest_container_evidence(selected["name"], today_start)
+    else:
+        selected_events = []
+        evidence = None
     active_ids = set(container.coordinator.active_container_ids())
     for row in fleet:
         row["attached"] = bool(row.get("container_id") and row["container_id"] in active_ids)
@@ -277,17 +341,30 @@ def _list_running_containers() -> list[str]:
 
 def _tuning_stats(container, days: int = 7) -> dict:
     since = utcnow_naive() - timedelta(days=days)
-    events = container.event_repo.get_for_window(since)
-    impact = tuning_impact(events)
-    per_container: Counter[str] = Counter()
-    for e in events:
-        if e.status in {"skipped", "dedup_skipped", "rate_limited", "analysis_cooldown"} and e.container_name:
-            per_container[e.container_name] += 1
+    breakdown = container.event_repo.get_window_status_breakdown(since)
+    noisiest = container.event_repo.get_top_noisy_containers(
+        since,
+        {"skipped", "dedup_skipped", "rate_limited", "analysis_cooldown"},
+        limit=5,
+    )
+    impact: Counter[str] = Counter()
+    total = 0
+    for status, classification, alert_sent, alert_error, cnt in breakdown:
+        count = int(cnt or 0)
+        total += count
+        impact[status] += count
+        if status == "analyzed" and not alert_sent and alert_error:
+            s = explain_suppression(alert_error) or {}
+            impact["supp:" + str(s.get("label"))] += count
+        if status == "analyzed" and alert_sent:
+            impact["alerted"] += count
+        if status == "container_event" and alert_sent:
+            impact["storm_alerted"] += count
     return {
         "days": days,
-        "impact": impact,
-        "total": len(events),
-        "noisiest": per_container.most_common(5),
+        "impact": dict(impact),
+        "total": total,
+        "noisiest": noisiest,
     }
 
 
@@ -315,6 +392,7 @@ def settings_page():
                 continue
             setattr(settings, key, value)
         container.settings_repo.save()
+        container.sentinel.invalidate_cache()
         container.coordinator.refresh_schedule()
         return redirect(url_for("settings_page", saved=1))
     return render_template(
@@ -338,6 +416,7 @@ def exclusions_page():
                 ExclusionRule(container_pattern=pattern, enabled=True)
             )
             db.session.commit()
+            container.sentinel.invalidate_cache()
             container.coordinator.trigger_reconcile()
         nxt = request.form.get("next")
         if nxt and nxt.startswith("/") and not nxt.startswith("//"):
@@ -348,7 +427,7 @@ def exclusions_page():
     # Which known containers does each rule currently match? (7-day event history)
     names = container.event_repo.get_distinct_container_names()
     matches = {
-        rule.id: sorted(n for n in names if rule.container_pattern.lower() in n.lower())
+        rule.id: sorted(n for n in names if matches_exclusion_pattern(rule.container_pattern, n))
         for rule in exclusions
     }
     return render_template("exclusions.html", exclusions=exclusions, matches=matches, known=sorted(names))
@@ -361,6 +440,7 @@ def exclusions_delete(rule_id: int):
     if rule is not None:
         container.exclusion_repo.delete(rule)
         db.session.commit()
+        container.sentinel.invalidate_cache()
         container.coordinator.trigger_reconcile()
     return redirect(url_for("exclusions_page"))
 
@@ -495,7 +575,7 @@ def container_page(name: str):
 
     issues = [i for i in svc.issue_repo.list_all(limit=200) if i.container_name == name][:20]
     mute = svc.mute_repo.get_active(name, now)
-    matching_rules = [r for r in svc.exclusion_repo.list_all() if r.enabled and r.container_pattern.lower() in name.lower()]
+    matching_rules = [r for r in svc.exclusion_repo.list_all() if r.enabled and matches_exclusion_pattern(r.container_pattern, name)]
 
     last = events[0] if events else None
     active_ids = set(svc.coordinator.active_container_ids())
@@ -536,24 +616,24 @@ def reports_page():
 
     # Weekly review strip: what happened in the last 7 days.
     now = utcnow_naive()
-    week = container.event_repo.get_for_window(now - timedelta(days=7))
+    week_since = now - timedelta(days=7)
+    week_breakdown = container.event_repo.get_window_status_breakdown(week_since)
+    noisiest = container.event_repo.get_top_noisy_containers(week_since, SKIPPED_STATUSES, limit=5)
     week_stats = {"alerts": 0, "critical": 0, "warning": 0, "chunks": 0, "suppressed": 0}
-    noisiest: Counter[str] = Counter()
-    for e in week:
-        if e.status == "container_event":
-            if e.alert_sent:
-                week_stats["alerts"] += 1
+    for status, classification, alert_sent, alert_error, cnt in week_breakdown:
+        count = int(cnt or 0)
+        if status == "container_event":
+            if alert_sent:
+                week_stats["alerts"] += count
             continue
-        week_stats["chunks"] += 1
-        if e.status == "analyzed":
-            if e.classification in ("critical", "warning"):
-                week_stats[e.classification] += 1
-            if e.alert_sent:
-                week_stats["alerts"] += 1
-            elif e.alert_error:
-                week_stats["suppressed"] += 1
-        if e.container_name and e.status in SKIPPED_STATUSES:
-            noisiest[e.container_name] += 1
+        week_stats["chunks"] += count
+        if status == "analyzed":
+            if classification in ("critical", "warning"):
+                week_stats[classification] += count
+            if alert_sent:
+                week_stats["alerts"] += count
+            elif alert_error:
+                week_stats["suppressed"] += count
     issue_counts = container.issue_repo.count_by_status()
     return render_template(
         "reports.html",
@@ -561,7 +641,7 @@ def reports_page():
         selected_report=selected,
         report_html=report_html,
         week=week_stats,
-        noisiest=noisiest.most_common(5),
+        noisiest=noisiest,
         issue_counts=issue_counts,
         settings=container.settings_repo.get(),
     )

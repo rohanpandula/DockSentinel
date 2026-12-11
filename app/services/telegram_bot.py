@@ -94,14 +94,17 @@ class TelegramBotService:
             self._thread.join(timeout=2)
 
     def _loop(self) -> None:
+        backoff = 5
         while not self._stop.is_set():
             try:
                 with self._app.app_context():
                     token = self._token()
                 if not token:
+                    backoff = 5
                     self._stop.wait(10)
                     continue
                 updates = self.notifier.get_updates(token, offset=self._offset, timeout=25)
+                backoff = 5
                 for update in updates:
                     update_id = int(update.get("update_id", 0))
                     self._offset = max(self._offset, update_id + 1)
@@ -111,10 +114,10 @@ class TelegramBotService:
                     except Exception:
                         logger.exception("telegram bot update dispatch failed")
             except Exception as exc:
-                # One line, no traceback: this fires every 5s while e.g. a 409
-                # conflict persists, and the message already says what's wrong.
-                logger.warning("telegram bot polling error: %s", exc)
-                self._stop.wait(5)
+                # Exponential backoff so persistent 409 / network failures don't spam logs.
+                logger.warning("telegram bot polling error (retry in %ds): %s", backoff, exc)
+                self._stop.wait(backoff)
+                backoff = min(backoff * 2, 300)
 
     def _token(self) -> str:
         settings = self.settings_repo.get()

@@ -112,7 +112,18 @@ class RuntimeCoordinator:
             cutoff = utcnow_naive() - timedelta(days=days)
             try:
                 deleted = self.event_repo.prune(cutoff)
-                LOGGER.info("pruned %d analysis events older than %d days", deleted, days)
+                op_deleted = 0
+                if hasattr(self.event_repo, "prune_operational"):
+                    op_deleted = self.event_repo.prune_operational(cutoff)
+                if hasattr(self.event_repo, "reclaim_space"):
+                    self.event_repo.reclaim_space()
+                LOGGER.info(
+                    "pruned %d analysis events (%d low-value, %d operational) older than %d days",
+                    deleted + op_deleted,
+                    deleted,
+                    op_deleted,
+                    days,
+                )
             except Exception:
                 LOGGER.warning("analysis event prune failed", exc_info=True)
 
@@ -279,7 +290,10 @@ class RuntimeCoordinator:
             self._start_health_monitor()
 
             if self.telegram_bot is not None:
-                self.telegram_bot.start()
+                if os.getenv("TELEGRAM_POLL_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"}:
+                    self.telegram_bot.start()
+                else:
+                    LOGGER.info("telegram bot polling disabled via TELEGRAM_POLL_ENABLED")
 
             db_state = SentinelState.singleton()
             db_state.last_error = state.last_error

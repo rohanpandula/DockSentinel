@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime
+from types import SimpleNamespace
 
-from sqlalchemy import and_, delete
+from sqlalchemy import and_, case, delete, func, or_
 
 from app.extensions import db
 from app.models.events import AnalysisEvent
@@ -191,6 +193,78 @@ class AnalysisEventRepository:
             .all()
         )
 
+    def get_window_status_breakdown(self, since: datetime) -> list[tuple]:
+        """Aggregated status/classification/alert counts since ``since`` without loading blobs."""
+        return (
+            db.session.query(
+                AnalysisEvent.status,
+                AnalysisEvent.classification,
+                AnalysisEvent.alert_sent,
+                AnalysisEvent.alert_error,
+                func.count(AnalysisEvent.id),
+            )
+            .filter(AnalysisEvent.created_at >= since)
+            .group_by(
+                AnalysisEvent.status,
+                AnalysisEvent.classification,
+                AnalysisEvent.alert_sent,
+                AnalysisEvent.alert_error,
+            )
+            .all()
+        )
+
+    def get_top_noisy_containers(
+        self, since: datetime, statuses: Iterable[str], limit: int = 5
+    ) -> list[tuple[str, int]]:
+        """Top containers by event count in ``statuses`` since ``since``."""
+        status_list = sorted({s for s in statuses if s})
+        if not status_list:
+            return []
+        rows = (
+            db.session.query(
+                AnalysisEvent.container_name,
+                func.count(AnalysisEvent.id),
+            )
+            .filter(
+                and_(
+                    AnalysisEvent.created_at >= since,
+                    AnalysisEvent.container_name.isnot(None),
+                    AnalysisEvent.status.in_(status_list),
+                )
+            )
+            .group_by(AnalysisEvent.container_name)
+            .order_by(func.count(AnalysisEvent.id).desc())
+            .limit(limit)
+            .all()
+        )
+        return [(str(name), int(cnt)) for name, cnt in rows]
+
+    def get_window_status_counts(self, since: datetime) -> dict[str, int]:
+        """Count of events per status since ``since``."""
+        rows = (
+            db.session.query(
+                AnalysisEvent.status,
+                func.count(AnalysisEvent.id),
+            )
+            .filter(AnalysisEvent.created_at >= since)
+            .group_by(AnalysisEvent.status)
+            .all()
+        )
+        return {str(status or "unknown"): int(cnt) for status, cnt in rows}
+
+    def get_window_substantive_events(self, since: datetime) -> list[AnalysisEvent]:
+        """LLM-analyzed and container lifecycle events since ``since`` (excludes skipped/dedup noise)."""
+        return (
+            AnalysisEvent.query.filter(
+                and_(
+                    AnalysisEvent.created_at >= since,
+                    AnalysisEvent.status.in_(["analyzed", "container_event"]),
+                )
+            )
+            .order_by(AnalysisEvent.created_at.asc())
+            .all()
+        )
+
     def get_recent(self, limit: int) -> list[AnalysisEvent]:
         return AnalysisEvent.query.order_by(AnalysisEvent.created_at.desc()).limit(limit).all()
 
@@ -239,6 +313,180 @@ class AnalysisEventRepository:
         result = db.session.execute(stmt)
         db.session.commit()
         return int(result.rowcount or 0)
+
+    def prune_operational(self, older_than: datetime) -> int:
+        """Delete old operational noise/error rows while keeping analyzed warnings/criticals
+        and alerted lifecycle events."""
+        stmt = delete(AnalysisEvent).where(
+            and_(
+                AnalysisEvent.created_at < older_than,
+                or_(
+                    AnalysisEvent.status.in_(["llm_error", "parse_error"]),
+                    and_(
+                        AnalysisEvent.status == "container_event",
+                        AnalysisEvent.alert_sent.is_(False),
+                    ),
+                    and_(
+                        AnalysisEvent.status == "analyzed",
+                        AnalysisEvent.classification == "noise",
+                    ),
+                ),
+            )
+        )
+        result = db.session.execute(stmt)
+        db.session.commit()
+        return int(result.rowcount or 0)
+
+    def reclaim_space(self, max_pages: int = 2000) -> None:
+        """Best-effort incremental vacuum on file-backed SQLite databases."""
+        engine = db.engine
+        if engine.dialect.name != "sqlite":
+            return
+        db_name = str(engine.url.database or "")
+        if not db_name or db_name == ":memory:":
+            return
+        try:
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                conn.exec_driver_sql(f"PRAGMA incremental_vacuum({int(max_pages)})")
+        except Exception:
+            pass
+
+    def get_today_fleet_rows(self, today_start: datetime) -> list[tuple]:
+        """Aggregated counts since ``today_start`` grouped for dashboard fleet + counters."""
+        name_expr = func.coalesce(AnalysisEvent.container_name, AnalysisEvent.container_id, "?")
+        has_err_expr = case((AnalysisEvent.alert_error.isnot(None), 1), else_=0)
+        return (
+            db.session.query(
+                name_expr,
+                AnalysisEvent.status,
+                AnalysisEvent.classification,
+                AnalysisEvent.alert_sent,
+                has_err_expr,
+                func.count(AnalysisEvent.id),
+                func.max(AnalysisEvent.created_at),
+                func.max(AnalysisEvent.container_id),
+            )
+            .filter(AnalysisEvent.created_at >= today_start)
+            .group_by(
+                name_expr,
+                AnalysisEvent.status,
+                AnalysisEvent.classification,
+                AnalysisEvent.alert_sent,
+                has_err_expr,
+            )
+            .all()
+        )
+
+    def get_today_latest_summaries(self, today_start: datetime) -> dict[str, str]:
+        """Newest non-empty summary per container since ``today_start``."""
+        name_expr = func.coalesce(AnalysisEvent.container_name, AnalysisEvent.container_id, "?")
+        subq = (
+            db.session.query(
+                name_expr.label("cname"),
+                func.max(AnalysisEvent.id).label("max_id"),
+            )
+            .filter(
+                and_(
+                    AnalysisEvent.created_at >= today_start,
+                    AnalysisEvent.summary.isnot(None),
+                    AnalysisEvent.summary != "",
+                )
+            )
+            .group_by(name_expr)
+            .subquery()
+        )
+        rows = (
+            db.session.query(subq.c.cname, AnalysisEvent.summary)
+            .join(AnalysisEvent, AnalysisEvent.id == subq.c.max_id)
+            .all()
+        )
+        return {str(cname): str(summary) for cname, summary in rows if summary}
+
+    def get_today_attention_events(self, today_start: datetime, limit: int = 25) -> list[AnalysisEvent]:
+        """Unalerted critical/warning analyzed events since ``today_start``."""
+        return (
+            AnalysisEvent.query.filter(
+                and_(
+                    AnalysisEvent.created_at >= today_start,
+                    AnalysisEvent.status == "analyzed",
+                    AnalysisEvent.classification.in_(["critical", "warning"]),
+                    AnalysisEvent.alert_sent.is_(False),
+                )
+            )
+            .order_by(AnalysisEvent.created_at.desc(), AnalysisEvent.id.desc())
+            .limit(limit)
+            .all()
+        )
+
+    def get_container_funnel_events(
+        self, container_name: str, today_start: datetime
+    ) -> list[SimpleNamespace]:
+        """Lightweight projection for build_funnel() without loading chunk_excerpt blobs."""
+        rows = (
+            db.session.query(
+                AnalysisEvent.status,
+                AnalysisEvent.classification,
+                AnalysisEvent.alert_sent,
+                AnalysisEvent.alert_error,
+                AnalysisEvent.created_at,
+            )
+            .filter(
+                and_(
+                    AnalysisEvent.created_at >= today_start,
+                    or_(
+                        AnalysisEvent.container_name == container_name,
+                        and_(
+                            AnalysisEvent.container_name.is_(None),
+                            AnalysisEvent.container_id == container_name,
+                        ),
+                    ),
+                )
+            )
+            .order_by(AnalysisEvent.created_at.desc(), AnalysisEvent.id.desc())
+            .all()
+        )
+        return [
+            SimpleNamespace(
+                status=r[0],
+                classification=r[1],
+                alert_sent=r[2],
+                alert_error=r[3],
+                created_at=r[4],
+            )
+            for r in rows
+        ]
+
+    def get_latest_container_evidence(
+        self, container_name: str, today_start: datetime
+    ) -> AnalysisEvent | None:
+        """Newest evidence row for a container since ``today_start``."""
+        name_filter = and_(
+            AnalysisEvent.created_at >= today_start,
+            or_(
+                AnalysisEvent.container_name == container_name,
+                and_(
+                    AnalysisEvent.container_name.is_(None),
+                    AnalysisEvent.container_id == container_name,
+                ),
+            ),
+        )
+        preferred = (
+            AnalysisEvent.query.filter(
+                and_(
+                    name_filter,
+                    AnalysisEvent.status.in_(["analyzed", "llm_error", "parse_error", "container_event"]),
+                )
+            )
+            .order_by(AnalysisEvent.created_at.desc(), AnalysisEvent.id.desc())
+            .first()
+        )
+        if preferred is not None:
+            return preferred
+        return (
+            AnalysisEvent.query.filter(name_filter)
+            .order_by(AnalysisEvent.created_at.desc(), AnalysisEvent.id.desc())
+            .first()
+        )
 
     def get_distinct_container_names(self) -> list[str]:
         return [

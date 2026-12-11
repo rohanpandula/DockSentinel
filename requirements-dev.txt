@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest==8.3.4
+pytest-mock==3.14.0
+pytest-cov==7.1.0

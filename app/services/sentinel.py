@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import re
+import threading
 import time
 from datetime import timedelta
 from typing import Any, TYPE_CHECKING
 
 import docker
+from flask import current_app, has_app_context
 
 from app.config_objects import AlertConfig, LLMConfig
 from app.extensions import db
@@ -27,6 +30,17 @@ from app.time_utils import utcnow_naive
 OPERATOR_STOP_WINDOW_SECONDS = 20.0
 OPERATOR_STOP_KEYWORD = "die:stopped"
 _TERM_SIGNALS = frozenset({"", "15", "term", "sigterm"})
+
+
+def matches_exclusion_pattern(pattern: str, container_name: str) -> bool:
+    """Match an exclusion rule against ``container_name`` (glob when wildcards are used, else substring)."""
+    pat = (pattern or "").strip().lower()
+    if not pat:
+        return False
+    lowered = (container_name or "").lower()
+    if any(ch in pat for ch in ("*", "?", "[")):
+        return fnmatch.fnmatchcase(lowered, pat)
+    return pat in lowered
 
 # Analysis-level cooldown: chunks whose token sets overlap at least this much
 # with the last analyzed chunk are considered "the same warning again".
@@ -95,6 +109,58 @@ class SentinelService:
         self.log_buffer = LogBuffer(16000, 4000, 600)
         # container_name -> time.monotonic() of the last kill(SIGTERM)/stop event
         self._operator_stops: dict[str, float] = {}
+        self._cache_lock = threading.Lock()
+        self._hot_cache_ttl_seconds = 5.0
+        self._cache_expires_at = 0.0
+        self._cached_enabled = True
+        self._cached_exclusions: tuple[str, ...] = ()
+        self._cached_limits: tuple[int, int, int, str, str | None, int] | None = None
+        self._cached_keyword_list: str | None = None
+        self._cached_prefilter: Prefilter | None = None
+
+    def invalidate_cache(self) -> None:
+        with self._cache_lock:
+            self._cache_expires_at = 0.0
+
+    @staticmethod
+    def _is_testing_env() -> bool:
+        return has_app_context() and bool(current_app.config.get("TESTING"))
+
+    def _get_hot_config(self) -> tuple[bool, tuple[str, ...], tuple[int, int, int, str, str | None, int], Prefilter]:
+        now = time.monotonic()
+        bypass_ttl = self._is_testing_env()
+        with self._cache_lock:
+            if not bypass_ttl and now < self._cache_expires_at and self._cached_prefilter is not None and self._cached_limits is not None:
+                return (
+                    self._cached_enabled,
+                    self._cached_exclusions,
+                    self._cached_limits,
+                    self._cached_prefilter,
+                )
+
+        enabled = bool(self._state().enabled)
+        settings = self._settings()
+        exclusions = tuple(row.container_pattern.lower() for row in self.exclusion_repo.list_enabled())
+        limits = (
+            settings.max_input_chars,
+            settings.max_input_tokens,
+            settings.reserved_output_tokens,
+            settings.token_estimation_strategy,
+            settings.llm_model,
+            settings.keyword_flush_delay_lines,
+        )
+        kw_raw = settings.keyword_list or ""
+
+        with self._cache_lock:
+            if self._cached_prefilter is None or self._cached_keyword_list != kw_raw:
+                keywords = [k.strip() for k in kw_raw.split(",") if k.strip()]
+                self._cached_prefilter = Prefilter(keywords)
+                self._cached_keyword_list = kw_raw
+            self._cached_enabled = enabled
+            self._cached_exclusions = exclusions
+            self._cached_limits = limits
+            self._cache_expires_at = 0.0 if bypass_ttl else (time.monotonic() + self._hot_cache_ttl_seconds)
+            return enabled, exclusions, limits, self._cached_prefilter
 
     def _settings(self) -> Settings:
         return Settings.singleton()
@@ -103,23 +169,32 @@ class SentinelService:
         return SentinelState.singleton()
 
     def _prefilter(self) -> Prefilter:
-        settings = self._settings()
-        keywords = [k.strip() for k in settings.keyword_list.split(",") if k.strip()]
-        return Prefilter(keywords)
+        _, _, _, prefilter = self._get_hot_config()
+        return prefilter
 
     def _sync_buffer_limits(self) -> None:
-        settings = self._settings()
+        _, _, limits, _ = self._get_hot_config()
+        if self._cached_limits == limits and (
+            self.log_buffer.max_input_chars == limits[0]
+            and self.log_buffer.max_input_tokens == limits[1]
+            and self.log_buffer.reserved_output_tokens == limits[2]
+            and self.log_buffer.token_strategy == limits[3]
+            and self.log_buffer.model_name == limits[4]
+            and self.log_buffer.keyword_flush_delay_lines == limits[5]
+        ):
+            return
         self.log_buffer.set_limits(
-            max_input_chars=settings.max_input_chars,
-            max_input_tokens=settings.max_input_tokens,
-            reserved_output_tokens=settings.reserved_output_tokens,
-            token_strategy=settings.token_estimation_strategy,
-            model_name=settings.llm_model,
-            keyword_flush_delay_lines=settings.keyword_flush_delay_lines,
+            max_input_chars=limits[0],
+            max_input_tokens=limits[1],
+            reserved_output_tokens=limits[2],
+            token_strategy=limits[3],
+            model_name=limits[4],
+            keyword_flush_delay_lines=limits[5],
         )
 
     def is_enabled(self) -> bool:
-        return self._state().enabled
+        enabled, _, _, _ = self._get_hot_config()
+        return enabled
 
     def set_enabled(self, enabled: bool) -> SentinelState:
         state = self._state()
@@ -127,6 +202,7 @@ class SentinelService:
         state.runtime_status = "running" if enabled else "stopped"
         state.started_at = utcnow_naive() if enabled else None
         db.session.commit()
+        self.invalidate_cache()
         return state
 
     def mark_runtime_degraded(self, error_message: str) -> None:
@@ -143,10 +219,8 @@ class SentinelService:
             db.session.commit()
 
     def is_excluded_container(self, container_name: str) -> bool:
-        for row in self.exclusion_repo.list_enabled():
-            if row.container_pattern.lower() in container_name.lower():
-                return True
-        return False
+        _, exclusions, _, _ = self._get_hot_config()
+        return any(matches_exclusion_pattern(pattern, container_name) for pattern in exclusions)
 
     def _prompt(self, key: PromptKey) -> PromptTemplate:
         template = self.prompt_repo.get_by_key(key)
@@ -390,6 +464,7 @@ class SentinelService:
         if not matched_keywords and not force:
             event.status = "skipped"
             event.classification = "noise"
+            event.chunk_excerpt = chunk_text[:200]
             self.event_repo.add(event)
             db.session.commit()
             return event

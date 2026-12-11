@@ -28,6 +28,7 @@ def create_exclusion(body: CreateExclusionBody):
     services.exclusion_repo.add(rule)
     db.session.commit()
 
+    services.sentinel.invalidate_cache()
     services.coordinator.trigger_reconcile()
     return ExclusionRuleSchema.model_validate(rule).model_dump(), 201
 
@@ -41,5 +42,6 @@ def delete_exclusion(rule_id: int):
 
     services.exclusion_repo.delete(rule)
     db.session.commit()
+    services.sentinel.invalidate_cache()
     services.coordinator.trigger_reconcile()
     return jsonify({"deleted": True}), 200

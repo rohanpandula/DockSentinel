@@ -94,7 +94,7 @@ class BriefingService:
         )
 
     @staticmethod
-    def _evidence(events: list[AnalysisEvent]) -> str:
+    def _evidence(events: list[AnalysisEvent], status_counts: dict[str, int] | None = None) -> str:
         """Prompt context: LLM-analysed events (worst first), pipeline counts, open issues.
 
         Rows that never reached the LLM (skipped/dedup/rate-limited/queued/excluded)
@@ -104,16 +104,21 @@ class BriefingService:
         analyzed = [e for e in events if e.status == "analyzed"]
         severity = {"critical": 0, "warning": 1, "noise": 2}
         analyzed.sort(key=lambda e: (severity.get(e.classification or "", 3), e.created_at))
-        status_counts = Counter(e.status or "unknown" for e in events)
+        if status_counts is not None:
+            counts = Counter(status_counts)
+            total_seen = sum(counts.values())
+        else:
+            counts = Counter(e.status or "unknown" for e in events)
+            total_seen = len(events)
         class_counts = Counter(e.classification or "unknown" for e in analyzed)
 
         lines = [
             "Pipeline totals for the window:",
-            f"- chunks seen: {len(events)}; analysed by LLM: {len(analyzed)} "
+            f"- chunks seen: {total_seen}; analysed by LLM: {len(analyzed)} "
             f"(critical={class_counts.get('critical', 0)}, warning={class_counts.get('warning', 0)}, "
             f"noise={class_counts.get('noise', 0)})",
             "- not analysed: "
-            + ", ".join(f"{k}={v}" for k, v in sorted(status_counts.items()) if k != "analyzed"),
+            + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()) if k != "analyzed"),
             "",
         ]
 
@@ -157,13 +162,14 @@ class BriefingService:
         period_end = now
         period_start = now - timedelta(hours=24)
 
-        events = self.event_repo.get_for_window(period_start)
+        events = self.event_repo.get_window_substantive_events(period_start)
+        status_counts = self.event_repo.get_window_status_counts(period_start)
 
         settings = self._settings()
         nightly_system = self._prompt(PromptKey.NIGHTLY_SYSTEM)
         nightly_report = self._prompt(PromptKey.NIGHTLY_REPORT)
 
-        evidence = self._evidence(events)
+        evidence = self._evidence(events, status_counts=status_counts)
         restart_evidence = self._restart_evidence(events)
 
         messages = [

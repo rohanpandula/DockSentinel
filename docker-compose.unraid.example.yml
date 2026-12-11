@@ -41,6 +41,10 @@ services:
       - MDNS_ENABLED=true
       - MDNS_HOSTNAME=docksentinel
       - MDNS_PORT=80
+      # Set false when another container already long-polls the same Telegram bot token.
+      - TELEGRAM_POLL_ENABLED=${TELEGRAM_POLL_ENABLED:-true}
+      # Set true only behind a trusted reverse proxy that strips/rewrites X-Forwarded-Host.
+      - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-false}
     volumes:
       - docksentinel_data:/data
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -48,6 +52,16 @@ services:
     # the host) resolve on Linux/Unraid; Docker Desktop already provides it.
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "1"
     networks:
       br0:
         ipv4_address: 10.0.0.X # <-- replace with a free IP on your LAN
