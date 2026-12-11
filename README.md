@@ -19,7 +19,7 @@ It suggests fixes for you to review. Approving an issue or resolving an incident
 - **Lifecycle signals:** records container exits, OOMs, restarts, and unhealthy transitions; detects exit/OOM storms without an LLM call.
 - **Briefings and prompts:** scheduled reports with Telegram delivery, on-demand reports, and editable prompt templates with version counters and reset-to-default controls.
 
-The application uses Flask/Jinja2, SQLite, SQLAlchemy, Alembic, Pydantic, APScheduler, and the Docker SDK. The image runs Python 3.12 as a non-root user. No separate database or frontend build is required.
+The application uses Flask/Jinja2 served by Waitress (`waitress-serve`, 8 threads), SQLite (WAL mode with `busy_timeout=5000` on file-backed databases), SQLAlchemy, Alembic, Pydantic, APScheduler, and the Docker SDK. The image runs Python 3.12 as a non-root user, and the Compose configurations drop all Linux capabilities (`cap_drop: [ALL]`), enforce `no-new-privileges`, cap memory at `1g`, and limit json-file logs (`50m`, 1 file). No separate database or frontend build is required.
 
 ## Quick start
 
@@ -115,12 +115,12 @@ Most runtime settings live in SQLite and are editable in **Settings** or with `P
 
 | Backend | Wrapper | Image availability |
 | --- | --- | --- |
-| Codex | `codex.sh` | CLI installed; supply authentication/configuration for `appuser` |
-| Gemini | `gemini.sh` | CLI installed; supply authentication/configuration for `appuser` |
+| Codex | `codex.sh` | Opt-in at image build (`--build-arg INSTALL_CLI_BACKENDS=true`); supply authentication/configuration for `appuser` |
+| Gemini | `gemini.sh` | Opt-in at image build (`--build-arg INSTALL_CLI_BACKENDS=true`); runs with `--sandbox` when supported; supply authentication/configuration for `appuser` |
 | Claude | `claude.sh` | Wrapper included; install the CLI separately |
 | Ollama | `ollama.sh` | Wrapper included; install the CLI separately; model comes from `OLLAMA_MODEL` (default `llama3`) |
 
-A CLI installed or logged in on the host is **not automatically available inside the container**. Install missing executables in a custom image and explicitly supply the needed credentials or configuration. The image's user home is `/home/appuser`.
+By default `INSTALL_CLI_BACKENDS` is `false` in [`Dockerfile`](Dockerfile), keeping the stock image free of Node/npm unless you explicitly enable CLI backends at build time. Even when built with CLI backends, a CLI installed or logged in on the host is **not automatically available inside the container** — explicitly supply the needed credentials or configuration for `appuser` (`/home/appuser`).
 
 Custom backends use an executable `<name>.sh`: read one prompt from stdin, write the response to stdout, and exit nonzero on failure. Configure `CLI_BACKENDS_DIR` to use another directory. Calls are serialized, have timeouts and retries, and receive a filtered environment. Treat CLI backend access as sensitive: wrappers differ in their tool restrictions.
 
@@ -156,6 +156,8 @@ The stock container normally uses UTC; verify its timezone when configuring the 
 | `MDNS_ENABLED` | `false`; set `true` to publish the LAN service |
 | `MDNS_HOSTNAME` / `MDNS_PORT` | `docksentinel` / `80`; match the advertised port to your deployment |
 | `BASIC_AUTH_USER` / `BASIC_AUTH_PASSWORD` | Unset; both must be set to require login |
+| `TELEGRAM_POLL_ENABLED` | `true`; set `false` to disable inbound Telegram `getUpdates` polling while keeping outbound alerts (useful when another container polls the same bot token) |
+| `TRUST_PROXY_HEADERS` | `false`; set `true` only behind a trusted reverse proxy that sets/strips `X-Forwarded-Host` for Origin/Referer CSRF checks |
 | `DOCKSENTINEL_CLI_ENV_PASSTHROUGH` | Optional comma-separated environment names to additionally expose to CLI processes |
 
 The CLI environment includes common path, locale, proxy, certificate, and provider configuration variables. App credentials such as `SECRET_KEY`, `DATABASE_URL`, and `BASIC_AUTH_*` are omitted by default. See [`app/services/cli_backends.py`](app/services/cli_backends.py) for the exact allowlist. Any extra deployment variable must be forwarded through Compose or your container configuration explicitly.
@@ -166,7 +168,7 @@ The CLI environment includes common path, locale, proxy, certificate, and provid
 2. Save its token in Settings, send `/start` to the bot, and use **Detect chat** to discover your chat ID, or enter the ID yourself.
 3. Save the chat ID and click **Test Telegram**.
 
-The bot uses outbound long polling; no webhook, public URL, or tunnel is required. It still needs access to Telegram. Operator actions are checked against the configured chat. Run one poller for a bot token.
+The bot uses outbound long polling; no webhook, public URL, or tunnel is required. It still needs access to Telegram, and the poller backs off automatically on repeated API/network errors. Operator actions are checked against the configured chat. Run one poller for a bot token — if another service already polls the same token, set `TELEGRAM_POLL_ENABLED=false` to keep outbound alerts without polling conflicts.
 
 An analysis alert includes its classification, container, summary, root-cause hypothesis, suggested fix, confidence, and event ID. Available actions include:
 
@@ -191,7 +193,7 @@ Commands supported in the operator chat:
 
 ## Incidents
 
-An incident groups alert-worthy occurrences by container, severity, and a normalized problem summary. Normalization removes changing details such as timestamps and numeric identifiers. Severity escalation can upgrade an existing incident and send a fresh notification; otherwise repeated occurrences update its existing Telegram message. Optional reminders are checked when another matching occurrence arrives.
+An incident groups alert-worthy occurrences by container, severity, and a normalized problem summary. Exact-signature matching removes changing details such as timestamps and numeric identifiers; if an exact signature misses, DockSentinel falls back to fuzzy content-token similarity against open incidents for the same container (using the stored `Incident.summary`) so minor LLM rewordings fold into the same incident instead of opening duplicates. Severity escalation can upgrade an existing incident and send a fresh notification; otherwise repeated occurrences edit the existing Telegram message in place. Optional reminders are checked when another matching occurrence arrives.
 
 Incident grouping happens **after alert gates**. Occurrences blocked by cooldowns, mutes, or other gates do not necessarily increment the incident count. Counts represent occurrences reaching that layer, not every matching log line.
 
@@ -201,7 +203,7 @@ Incident grouping happens **after alert gates**. Occurrences blocked by cooldown
 | `incident_reminder_hours` | `0` | Matching recurrences can send a reminder after this interval; `0` disables reminders |
 | `incident_notify_on_resolve` | `true` | Send a closing notification on automatic resolution |
 
-A background job checks for quiet incidents every five minutes. Resolution means the incident record was closed; it is not proof that a service recovered or that a fix ran. You can also resolve from the dashboard, Telegram, or API.
+A background job checks for quiet incidents every five minutes, skipping auto-resolution while the container still has `rate_limited` or `queued` events inside the resolve window so throttling pauses do not cause false resolve/re-open cycles. Resolution means the incident record was closed; it is not proof that a service recovered or that a fix ran. You can also resolve from the dashboard, Telegram, or API.
 
 ## Noise reduction and alert policy
 
@@ -232,7 +234,7 @@ The prefilter uses word boundaries and guards against benign JSON values. Tune k
 
 **Batching uses a maximum age, not a sliding debounce.** With a window of `300`, the first chunk starts a five-minute timer. Later chunks join the batch without resetting it, so a continuously noisy container still gets analyzed. Combined input is bounded by the character budget and remains subject to downstream checks.
 
-**Mutes and exclusions serve different purposes.** Mutes suppress alerts while retaining analysis; exclusions stop the watcher attaching to matching containers and prevent manual analysis. Exclusion patterns are case-insensitive substrings, not regular expressions or glob patterns. Startup seeds missing defaults: `docksentinel`, `ollama`, `portainer`, and `open-webui`; deleting one of these defaults can cause it to return on restart.
+**Mutes and exclusions serve different purposes.** Mutes suppress alerts while retaining analysis; exclusions stop the watcher attaching to matching containers and prevent manual analysis. Exclusion patterns support case-insensitive **glob wildcards** (`*`, `?`, `[`, e.g., `mozart*`) when wildcard characters are present, and case-insensitive substring matching otherwise. Startup seeds missing defaults: `docksentinel`, `ollama`, `portainer`, and `open-webui`; deleting one of these defaults can cause it to return on restart.
 
 ## Unraid and LAN discovery
 
@@ -283,9 +285,9 @@ docker compose logs --tail=100 docksentinel
 curl -fsS http://localhost:5050/api/health
 ```
 
-The entrypoint runs `alembic upgrade head` before starting Flask and handles known legacy pre-Alembic schemas. Migrations change persistent state: if rolling back, restore a compatible database backup along with the earlier application version. Do not use `docker compose down -v` unless you intend to delete the named data volume.
+The entrypoint runs `alembic upgrade head` before starting Waitress (`waitress-serve`) and handles known legacy pre-Alembic schemas. Migrations change persistent state: if rolling back, restore a compatible database backup along with the earlier application version. Do not use `docker compose down -v` unless you intend to delete the named data volume.
 
-Event retention removes old analysis-event rows, including lifecycle history, rather than all database records. Retention is not a substitute for a backup.
+The daily `03:15` retention job prunes low-value pipeline rows (`skipped`, `dedup_skipped`, `analysis_cooldown`, `rate_limited`, `queued`, `excluded`) as well as old operational noise (`llm_error`, `parse_error`, unalerted `container_event`, and `noise`-classified `analyzed` rows) while preserving analyzed warnings/criticals and alerted lifecycle events, then runs SQLite `incremental_vacuum`. Retention is not a substitute for a backup.
 
 ## API reference
 
@@ -293,7 +295,7 @@ Requests and responses use JSON. Authenticate with HTTP Basic auth when enabled.
 
 | Method | Endpoint | Purpose / parameters |
 | --- | --- | --- |
-| GET | `/api/health` | Process liveness plus runtime state |
+| GET | `/api/health` | Truthful runtime health (`ok`, `degraded`, or `stopped`) plus state details |
 | GET | `/api/settings` | Settings; API key and Telegram token masked |
 | PUT | `/api/settings` | Partial update; blank/masked secrets preserve values, `null` clears supported secret fields |
 | POST | `/api/settings/test-llm` | Tests **saved** LLM settings |
@@ -326,7 +328,7 @@ Requests and responses use JSON. Authenticate with HTTP Basic auth when enabled.
 
 Dates use ISO 8601; insights sort accepts `created_at` or `-created_at`. The Events page's status/delivery filters are UI filters, not additional `/api/insights` parameters. An issue experiment targeting a different `base_url` does not receive the stored API key unless a key is supplied in that request.
 
-`GET /api/health` returns HTTP 200 with `status: "ok"` when the app can serve the request. Inspect `runtime.runtime_status`, `runtime.llm_failure_count`, and runtime errors for operational health. A healthy Docker container is not proof of successful LLM analysis or Telegram delivery.
+`GET /api/health` returns HTTP 200 with `status` set to `"stopped"` when Sentinel is disabled, `"degraded"` when `runtime_status == "degraded"`, `llm_failure_count > 0`, or `last_error` is set, and `"ok"` when running cleanly. A healthy Docker container alone is not proof of successful Telegram delivery.
 
 ## Local development
 
@@ -335,7 +337,7 @@ Use Python 3.12, the same version as the image and CI. Set an **absolute** datab
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 mkdir -p data
 export FLASK_ENV=development
 export SECRET_KEY="$(openssl rand -hex 32)"
@@ -361,7 +363,7 @@ Run `alembic upgrade head` after pulling new migrations. Outside testing, the ap
 TESTING=true START_COORDINATOR=false python -m pytest -q
 ```
 
-Pytest always runs with coverage via [`pytest.ini`](pytest.ini), including with `-q`. The gate is **80%**, and an HTML report is written to `htmlcov/index.html`. The September 21, 2026 verification completed **230 tests with 88.94% coverage**.
+Pytest always runs with coverage via [`pytest.ini`](pytest.ini), including with `-q`. The gate is **80%**, and an HTML report is written to `htmlcov/index.html`. The December 11, 2026 verification completed **244 tests with 89.27% coverage**.
 
 The suite covers APIs, validation, templates, alert policy, incidents, coalescing, Telegram decisions, reports, CLI execution, request security, migrations, and pipeline integration. CI runs the suite on pushes and pull requests using Python 3.12. Tests do not establish live connectivity to your configured LLM or Telegram account; use the Settings tests for those integrations.
 
@@ -393,15 +395,15 @@ Prompt keys are `SENTINEL_SYSTEM`, `SENTINEL_ANALYSIS`, `JSON_OUTPUT_GUARD`, `NI
 | Docker socket permission denied | Inspect `ls -ln /var/run/docker.sock` on the host; add its numeric group ID under the service's `group_add` and recreate the container. |
 | LLM test fails | Verify the URL is reachable from the container, the model is installed, and provider credentials/options are correct. For CLI mode, check the executable and authentication inside the container. |
 | An event did not alert | Inspect its pipeline status and delivery explanation; check severity/confidence, cooldowns, mutes, rejected issues, rate limits, and incident updates. |
-| Telegram detection sees no chat | Save the token first, send `/start`, and ensure the coordinator/poller is running and no other process is consuming the same bot's updates. |
+| Telegram detection sees no chat | Save the token first, send `/start`, and ensure `TELEGRAM_POLL_ENABLED` is `true`, the coordinator/poller is running, and no other process is consuming the same bot's updates (the poller also backs off on repeated errors). |
 | `docksentinel.local` does not resolve | Use the assigned IP; verify mDNS is enabled and multicast can cross the relevant LAN segment. |
 | Basic auth is not active | Verify **both** variables are passed into the container, not just defined in the host `.env`; recreate after changing them. |
 | Database tables are missing locally | Check the absolute `DATABASE_URL` and run `alembic upgrade head` with that same environment. |
-| Writes return 403 behind a proxy | Check the forwarded host and browser Origin/Referer. Configure the trusted proxy to set forwarding headers consistently. |
+| Writes return 403 behind a proxy | Check the forwarded host and browser Origin/Referer. Set `TRUST_PROXY_HEADERS=true` when behind a trusted reverse proxy that sets/strips `X-Forwarded-Host` consistently. |
 
 ## Security and data boundaries
 
-- The dashboard can read logs, change configuration, trigger LLM requests, and send notifications. Restrict access and enable authentication before exposing it beyond a trusted network. The bundled entrypoint uses Flask's server; public-facing production serving needs an appropriate deployment/proxy setup.
+- The dashboard can read logs, change configuration, trigger LLM requests, and send notifications. Restrict access and enable authentication before exposing it beyond a trusted network. While the container serves via Waitress with dropped Linux capabilities (`cap_drop: [ALL]`), `no-new-privileges`, and bounded memory (`1g`), public-facing production serving still needs TLS and authentication via an appropriate reverse proxy.
 - The Docker socket is privileged. Mounting it with `:ro` does **not** make the Docker API read-only; a process that can access the socket may control the daemon.
 - Logs can contain credentials and untrusted text. Selected excerpts are stored in SQLite and sent to the configured model; alert/report content is sent to Telegram. Choose providers and retention accordingly.
 - API keys and bot tokens are masked in settings responses but stored in the database. Protect database backups, `.env`, and CLI authentication files.
