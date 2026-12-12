@@ -4,8 +4,8 @@ milestone: v0.2
 milestone_name: milestone
 status: verifying
 stopped_at: Completed 05-03-PLAN.md — Phase 5 complete
-last_updated: "2026-04-14T21:05:22.417Z"
-last_activity: 2026-04-14
+last_updated: "2026-12-12T07:32:14.494Z"
+last_activity: 2026-12-12
 progress:
   total_phases: 5
   completed_phases: 5
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-04-04)
 Phase: 05 (api-quality-and-hardening) — EXECUTING
 Plan: 3 of 3
 Status: Phase complete — ready for verification
-Last activity: 2026-04-14
+Last activity: 2026-12-12 — Completed quick task 261211-wnq to install test dependencies in CI.
 
 Progress: [░░░░░░░░░░] 0%
 
@@ -101,6 +101,12 @@ None yet.
 
 - Phase 5: Flask-Pydantic v0.14.0 Pydantic v2 compatibility is MEDIUM confidence — validate with a minimal integration test before adopting `@validate` decorator; fallback is manual `request.get_json()` + `model_validate()` inline
 - Phase 5: Actual coverage baseline is unverified (estimate is 40-50%); run `pytest-cov` as first action in Phase 5 before setting threshold
+
+### Quick Tasks Completed
+
+| # | Description | Date | Commit | Directory |
+|---|-------------|------|--------|-----------|
+| 261211-wnq | Install test dependencies in CI | 2026-12-12 | `a09fbd9` | [261211-wnq](./quick/261211-wnq-install-docksentinel-test-requirements-i/) |
 
 ## Session Continuity
 
